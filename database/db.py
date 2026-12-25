@@ -6,7 +6,7 @@ chunks    検索とRAG用に分割した本文。ページ番号を持つ
 tags      固定の分類表 (分野・種類)。document_tags で文書に付与
 embeddings チャンクの埋め込みベクトル (float32)
 articles  ニュース見出し (一次資料ではない。話題の検知用)
-users / sessions / usage  利用者、ログイン、1日ごとの質問回数 (server/auth.py)
+users / sessions / usage  利用者、ログイン、1日ごとの質問回数 (core/accounts.py)
 """
 import json
 import sqlite3

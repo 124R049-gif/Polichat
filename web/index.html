@@ -294,7 +294,10 @@ async function ask(question) {
 
   let answer = "", failed = false;
   const handle = (ev) => {
-    if (ev.type === "sources") {
+    if (ev.type === "queued") {
+      phase = "順番待ちです (他の質問の回答を生成中)";
+      tick();
+    } else if (ev.type === "sources") {
       if (ev.sources.length) srcEl.innerHTML = sourcesHtml(ev.sources);
       phase = "回答を作成しています";
     } else if (ev.type === "delta") {

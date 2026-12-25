@@ -27,12 +27,43 @@ source/sources.json (収集対象の台帳)
 - `POST /api/chat` の `filters`: `{org_types, fields, date_from, date_to}`。条件に合う文書のチャンクだけを検索対象にする
 - 履歴には質問と回答だけを入れ、資料本文は毎回検索し直す。続きの質問は直前の質問を足して検索する
 - GPUを使えない時間帯は回答を受け付けない (CPUでは終わらないため)
-- 画面以外の API はログインが必要 (`server/auth.py`)。利用者は `python main.py user add` で登録する
+- 画面以外の API はログインが必要 (`core/accounts.py`)。利用者は `python main.py user add` で登録する
   - パスワードは scrypt のソルト付きハッシュ、Cookie のセッショントークンは DB に SHA-256 だけを保存
   - Cookie は HttpOnly・SameSite=Lax。POST は JSON だけを受け付け、他サイトのフォームからの送信を防ぐ
   - ログイン失敗は利用者名ごとに5回、接続元ごとに20回で15分止める
   - 質問は利用者ごと1日の回数を数え、上限を超えたら 429 を返す。サーバー側の失敗は回数を戻す
 - 既定では 127.0.0.1 で待ち受ける。外から使わせるときは `--host` を指定する
+
+## 入口と共通部分 (Web 画面と Bot の分離)
+
+```
+入口 (表示と操作だけ)          共通部分 (core/)
+  server/  Web 画面   ─┐
+  bot/discord_bot      ├─→  accounts        利用者・セッション・1日の回数
+  bot/slack_bot        ─┘    answer_service  順番待ち → 資料検索 → 生成 → 回数の精算
+        └ bot/common.py  Bot 共通 (受付・スレッド橋渡し・長文分割・出典の値)
+```
+
+- 回数を1つ使う (`accounts.consume`) のは入口側。断り方が入口ごとに違うため (Web は 429、Bot は本人だけに見える返信)
+- `answer_service.answer()` はイベント (`queued` / `sources` / `delta` / `error` / `done`) を返す。
+  サーバー側の失敗 (CPU の時間帯、LLM の障害、想定外の例外) では回数を戻す。利用者の中止では戻さない
+- 同時生成数 `llm.max_concurrent` は Web と Bot の合計。別プロセスでも、このPCの一時フォルダのロックファイルで数える
+- Bot の利用者は `discord:<ID>` / `slack:<ワークスペースID>:<利用者ID>` のような名前で自動的に作られ、
+  `python main.py user limit/disable` で Web の利用者と同じように管理できる
+
+### Slack Bot (`bot/slack_bot.py`)
+
+- Bolt for Python の非同期版 (`AsyncApp`) を Socket Mode で動かす。生成は `common.events()` が別スレッドで回す
+- 受け方は @メンション (`app_mention`) と Bot との DM (`message.im`) だけ。`/ask` は `slack.slash_ask` で有効にしたときだけ登録する
+- 回答はメンションした投稿のスレッドに投稿し、生成中は `chat.update` で書き換える (間隔 `slack.edit_interval`、
+  `common.EDIT_INTERVAL` 未満にはしない。429 は Retry-After を待ってやり直す)。3500 文字で分割し、続きと出典は同じスレッドへ
+- LLM の Markdown は mrkdwn に直す (`& < >` をエスケープ、`[題](url)` → `<url|題>`、太字・見出し・箇条書き)
+- 続きの質問: スレッド内でメンションされたら `conversations.replies` でやりとりを読み、`history` にする (直近6件)。
+  Bot の投稿にはメタデータ (`kanshi_answer` / `kanshi_other`) を付け、回答だけを assistant、出典・通知は除く。
+  人の発言は Bot へのメンションを含むものだけ (DM はすべて) を user にする
+- 暴発の防止: subtype 付き・編集・Bot の発言には反応しない。同じ投稿 (channel, ts) にはプロセス内で1回だけ答える
+  (Socket Mode の再送対策)。同じ利用者の回答の生成中に来た質問は、回数を使う前に断る
+- 投稿できない (Bot がチャンネルにいない) ときは回数を戻し、本人にだけ招待の方法を返す。LLM の失敗時は出典を付けない
 
 ## ファイル構成
 
@@ -55,9 +86,13 @@ source/sources.json (収集対象の台帳)
 | `rag/vector_db.py` | 埋め込みの作成・保存・類似検索 |
 | `rag/answer.py` | 併用検索と出典付き回答 |
 | `server/app.py` | API サーバー |
-| `server/auth.py` | ログイン、セッション、1日の利用回数 |
+| `core/accounts.py` | 利用者、ログイン、セッション、1日の利用回数 (Web と Bot で共通) |
+| `core/answer_service.py` | 質問1件の処理 (順番待ち・検索・生成・回数の精算)。Web と Bot で共通 |
+| `server/throttle.py` | Web のログイン失敗の制限 |
+| `bot/common.py` | Bot 共通 (利用者の受付、生成スレッドとの橋渡し、長文の分割、出典の値) |
 | `web/index.html` | チャット画面 |
-| `bot/discord_bot.py` | Discord Bot (`/ask`・`/status`)。利用回数は `discord:<ID>` の利用者として数える |
+| `bot/discord_bot.py` | Discord Bot (`/ask`・`/status`)。Discord での表示と操作だけ |
+| `bot/slack_bot.py` | Slack Bot (メンション・DM・`/status`、Socket Mode)。Slack での表示と操作だけ |
 | `llm/tunnel.py` | LLM サーバーへの SSH ポート転送を serve / bot と一緒に起動 |
 | `nihon-kanshi.spec` | exe 化 (PyInstaller) の設定 |
 

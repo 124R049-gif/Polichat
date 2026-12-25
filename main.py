@@ -12,6 +12,7 @@
   python main.py ask "質問"          資料に基づき出典付きで回答
   python main.py serve              チャット画面を起動 (http://127.0.0.1:8000/)
   python main.py bot                Discord Bot を起動 (/ask で質問)
+  python main.py slack              Slack Bot を起動 (/ask・メンション・DM で質問)
   python main.py user add 名前       利用者を登録 (パスワードは対話で入力)
   python main.py user list           利用者と本日の利用回数
   python main.py user limit 名前 --limit 50   1日の上限を変更 (passwd / disable / enable / delete もある)
@@ -132,9 +133,20 @@ def cmd_bot(args):
     discord_bot.run()
 
 
+def cmd_slack(args):
+    import scheduler
+    from bot import slack_bot
+    from llm import tunnel
+    slack_bot.tokens()   # トークンがなければ、トンネルなどを起動する前に止める
+    tunnel.start()
+    scheduler.start_background()
+    print("Slack Bot を起動します (Ctrl+C で終了)")
+    slack_bot.run()
+
+
 def _ask_password():
     from getpass import getpass
-    from server.auth import validate_password
+    from core.accounts import validate_password
     while True:
         password = getpass("パスワード: ")
         if problem := validate_password(password):
@@ -147,7 +159,7 @@ def _ask_password():
 
 def cmd_user(args):
     import sqlite3
-    from server import auth
+    from core import accounts as auth
     init_db()
     if args.action == "list":
         users = auth.list_users()
@@ -224,6 +236,7 @@ def main():
     p.set_defaults(func=cmd_serve)
 
     sub.add_parser("bot", help="Discord Bot を起動").set_defaults(func=cmd_bot)
+    sub.add_parser("slack", help="Slack Bot を起動").set_defaults(func=cmd_slack)
 
     p = sub.add_parser("user", help="利用者の管理")
     p.add_argument("action", choices=["add", "list", "passwd", "limit", "disable", "enable", "delete"])
