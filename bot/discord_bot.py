@@ -40,6 +40,16 @@ BUSY_MESSAGE = "前の質問の回答を生成中です。終わってから次�
 USAGE = ("使い方: `@Bot名 URL` で記事・X の投稿・YouTube を解説します (`@Bot名 URL 質問` で質問も付けられます)。"
          "URL なしの `@Bot名 質問` は資料に基づいて回答します。")
 SEARCHING = "資料を検索しています…"
+QUEUED = "順番待ちです (他の質問の回答を生成中)"
+# 回答の最初の文字が届くまでの待機中に、順に切り替えて表示する文 (CPU では1分以上かかることもある)
+WAIT_MESSAGES = {
+    "search": ["資料を検索しています", "省庁の資料をめくっています", "国会会議録をさかのぼっています",
+               "関係しそうな資料を選んでいます"],
+    "prepare": ["資料をまとめています", "質問について議員が討論しています", "審議を通しています",
+                "答弁書を作成しています", "出典を確かめています", "閣議にかけています"],
+}
+WAIT_STEP = 4.0      # 待機用の文を切り替える間隔 (秒)
+TYPING_STEP = 8.0    # 「入力中…」の表示は約10秒で消えるので、それより短い間隔で出し直す
 _BUSY = set()   # 回答を生成中の利用者。連投・二重送信は回数を使う前に断る
 
 
@@ -66,6 +76,11 @@ def _source_embeds(sources):
             for i, b in enumerate(embeds[:10]) if b]
 
 
+def _discord_markdown(text):
+    """Discord で表示できない Markdown を直す。見出しは ### までなので、#### 以下は太字にする。"""
+    return re.sub(r"^([ \t]*)#{4,}[ \t]*(.+?)[ \t]*#*[ \t]*$", r"\1**\2**", text, flags=re.M)
+
+
 def _quote(question):
     return f"> {' '.join(question.split())[:300]}\n\n"
 
@@ -86,25 +101,59 @@ class Reply:
 
     start(content) は最初のメッセージを出して Message を返す。extra(content, **kw) は続きを送って Message を返す。"""
 
-    def __init__(self, start, extra, header=""):
+    def __init__(self, start, extra, header="", channel=None):
         self.start, self.extra, self.header = start, extra, header
+        self.channel = channel   # 「入力中…」を出すチャンネル
         self.messages, self.shown = [], []   # 送ったメッセージと、その表示中の内容
         self.last_edit = 0.0
+        self._lock = asyncio.Lock()   # 待機表示の切り替えと回答の表示が同時に書き換えないように
 
     async def show(self, body, final=False):
-        text = self.header + body + ("" if final else CURSOR)
-        for i, page in enumerate(common.pages(text, MESSAGE_LIMIT)):
-            if i < len(self.messages):
-                if self.shown[i] != page:
-                    await self.messages[i].edit(content=page)
-            elif i == 0:
-                self.messages.append(await self.start(page))
-                self.shown.append(None)
-            else:
-                self.messages.append(await self.extra(page))
-                self.shown.append(None)
-            self.shown[i] = page
-        self.last_edit = time.monotonic()
+        async with self._lock:
+            text = self.header + _discord_markdown(body) + ("" if final else CURSOR)
+            for i, page in enumerate(common.pages(text, MESSAGE_LIMIT)):
+                if i < len(self.messages):
+                    if self.shown[i] != page:
+                        await self.messages[i].edit(content=page)
+                elif i == 0:
+                    self.messages.append(await self.start(page))
+                    self.shown.append(None)
+                else:
+                    self.messages.append(await self.extra(page))
+                    self.shown.append(None)
+                self.shown[i] = page
+            self.last_edit = time.monotonic()
+
+
+async def _keep_typing(channel):
+    """回答が終わるまで「Polichat が入力中…」を出し続ける。権限がない場所では黙ってやめる。"""
+    if channel is None:
+        return
+    try:
+        while True:
+            await channel.typing()
+            await asyncio.sleep(TYPING_STEP)
+    except (discord.HTTPException, AttributeError):
+        pass
+
+
+async def _rotate_waiting(reply, state):
+    """最初の文字が届くまで、待機用の文と経過秒数を切り替えて表示する。"""
+    started = time.monotonic()
+    n, phase = 0, state["phase"]
+    while not state["text"]:
+        await asyncio.sleep(WAIT_STEP)
+        if state["text"]:
+            break
+        n = 0 if state["phase"] != phase else n + 1   # 段階が変わったら、その段階の最初の文から
+        phase = state["phase"]
+        elapsed = int(time.monotonic() - started)
+        if state["phase"] == "queued":
+            body = f"{QUEUED}… ({elapsed}秒)"
+        else:
+            msgs = WAIT_MESSAGES[state["phase"]]
+            body = f"{msgs[n % len(msgs)]}… ({elapsed}秒)"
+        await _quietly(reply.show(body))
 
 
 def interaction_reply(interaction):
@@ -115,7 +164,7 @@ def interaction_reply(interaction):
     async def extra(content, **kw):
         return await interaction.followup.send(content, wait=True, **kw)
 
-    return Reply(start, extra)
+    return Reply(start, extra, channel=interaction.channel)
 
 
 def message_reply(message):
@@ -126,7 +175,7 @@ def message_reply(message):
     async def extra(content, **kw):
         return await message.channel.send(content, **kw)
 
-    return Reply(start, extra)
+    return Reply(start, extra, channel=message.channel)
 
 
 async def run_answer(reply, user, day, question, ext_id, status=SEARCHING, plan_fn=None, notify=None):
@@ -135,18 +184,29 @@ async def run_answer(reply, user, day, question, ext_id, status=SEARCHING, plan_
     notify(text): 本人にだけ見せる通知 (出典がないときの残り回数)。なければ送らない。"""
     text, sources, error = "", [], None
     await reply.show(status)
-    async for ev in common.events(user, day, question, plan_fn=plan_fn):
-        if ev["type"] == "queued":
-            status = "順番待ちです (他の質問の回答を生成中)…"
-            await _quietly(reply.show(status))
-        elif ev["type"] == "sources":
-            sources = ev["sources"]
-        elif ev["type"] == "delta":
-            text += ev["text"]
-            if time.monotonic() - reply.last_edit >= common.EDIT_INTERVAL:
-                await _quietly(reply.show(text))   # 途中の失敗は最後の表示でやり直す
-        elif ev["type"] == "error":
-            error = ev["message"]
+    state = {"phase": "search", "text": False}
+    typing = asyncio.create_task(_keep_typing(reply.channel))
+    waiting = asyncio.create_task(_rotate_waiting(reply, state))
+    try:
+        async for ev in common.events(user, day, question, plan_fn=plan_fn):
+            if ev["type"] == "queued":
+                state["phase"] = "queued"
+                await _quietly(reply.show(f"{QUEUED}…"))
+            elif ev["type"] == "sources":
+                sources = ev["sources"]
+                state["phase"] = "prepare"
+            elif ev["type"] == "delta":
+                if not state["text"]:
+                    state["text"] = True
+                    waiting.cancel()   # 待機表示が回答を上書きしないよう、最初の文字で止める
+                text += ev["text"]
+                if time.monotonic() - reply.last_edit >= common.EDIT_INTERVAL:
+                    await _quietly(reply.show(text))   # 途中の失敗は最後の表示でやり直す
+            elif ev["type"] == "error":
+                error = ev["message"]
+    finally:
+        waiting.cancel()
+        typing.cancel()
 
     if error:
         text += f"\n\n⚠️ {error}"
@@ -305,11 +365,19 @@ async def status(interaction: discord.Interaction):
     if not bot.permitted(interaction):
         await interaction.response.send_message(NOT_HERE, ephemeral=True)
         return
+    await interaction.response.send_message(await _status_text(interaction.user), ephemeral=True)
+
+
+async def _status_text(user):
     st = await asyncio.to_thread(service_status)
-    left, limit = await asyncio.to_thread(common.remaining, _ext_id(interaction.user))
-    await interaction.response.send_message(
-        f"モデル: {st['model']} ({st['device'].upper()})\n資料: {st['documents']} 件 ({st['sources']} 機関)\n"
-        f"本日の残り: {left} / {limit} 回", ephemeral=True)
+    left, limit = await asyncio.to_thread(common.remaining, _ext_id(user))
+    return (f"モデル: {st['model']} ({st['device'].upper()})\n資料: {st['documents']} 件 ({st['sources']} 機関)\n"
+            f"本日の残り: {left} / {limit} 回")
+
+
+# DM やメンションで、コマンドのつもりで打たれた語。質問として回数を使わずに答える
+STATUS_WORDS = {"status", "/status", "ステータス", "状態", "残り", "残り回数"}
+HELP_WORDS = {"help", "/help", "ヘルプ", "使い方", "?", "？"}
 
 
 # ---- メンション ----
@@ -351,8 +419,12 @@ async def on_message(message: discord.Message):
     question = " ".join(question.split()) or None
     if not urls and message.reference:
         urls = await _referenced_urls(message)
-    if not urls and not question:
+    word = (question or "").lower()
+    if not urls and (not question or word in HELP_WORDS):
         await _quietly(message.reply(USAGE, mention_author=False))
+        return
+    if not urls and word in STATUS_WORDS:
+        await _quietly(message.reply(await _status_text(message.author), mention_author=False))
         return
     if question and len(question) > QUESTION_LIMIT:
         await _quietly(message.reply(f"質問は {QUESTION_LIMIT} 文字以内にしてください。", mention_author=False))
